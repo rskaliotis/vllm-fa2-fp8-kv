@@ -2,29 +2,32 @@
 
 FP8 KV-cache for vLLM's **FlashAttention-2** backend on **Ampere** GPUs (RTX 3090 / SM 8.6).
 
+Warning: Completely vibe coded! This paragraph is the only human generated
+content in the repo. I put this together so I could quantize my KV cache
+without loss of performance while using my older GPUs. It works well for my
+specific use case of Qwen 3.6 27B with MTP spread across two RTX 3090 GPUs via
+tensor parallelism. Perhaps this will be useful for someone else, though I make
+no claims about its ability to work in other use cases, or its correctness in
+this one for that matter...
+
 ## Purpose
 
 vLLM only supports an FP8 KV cache through FlashAttention-3 (Hopper) or FlashInfer. On
 Ampere, `--kv-cache-dtype fp8` is hard-gated off for FA2. These patches add a **storage-only
 FP8 (e4m3) KV-cache read path** to the FA2 paged kernel so that, on a dual RTX 3090 box, you
-can roughly **double usable KV-cache capacity** (longer context / more concurrency at the same
-VRAM) while keeping **FlashAttention-2**, **MTP speculative decoding**, and **tensor parallelism**
-— e.g. serving `Qwen/Qwen3.6-27B-FP8` across two NVLinked 3090s.
+can roughly **double usable KV-cache capacity** while keeping **FlashAttention-2**,
+**MTP speculative decoding**, and **tensor parallelism**.
 
 Ampere has no FP8 tensor cores, so this is *storage only*: K/V are kept as e4m3 in the paged
 cache and **dequantized to bf16 in registers at load time** inside the kernel. The query stays
 bf16 and the attention math (QK · softmax · PV) is unchanged.
 
-Validated end-to-end: the standalone kernel tests pass 72/72; BF16-vs-FP8 greedy outputs are
-identical; MTP acceptance ~94% with FP8 KV; and FP8 gives ~2.18× the KV-cache tokens of BF16
-on the same hardware (head_dim 256, dual RTX 3090, TP=2).
-
 ## What's in here
 
 ```
-patches/flash-attention-fp8-kv.patch   # the FA2 fork: kernel dequant path + build
-patches/vllm-fp8-kv.patch              # vLLM: backend gate, query stays bf16, descale plumbing
-tests/test_fa2_fp8_kv.py               # standalone kernel correctness (72 cases, head_dim 128 & 256)
+patches/flash-attention-fp8-kv.patch       # the FA2 fork: kernel dequant path + build
+patches/vllm-fp8-kv.patch                  # vLLM: backend gate, query stays bf16, descale plumbing
+tests/test_fa2_fp8_kv.py                   # standalone kernel correctness
 tests/compare_capture.py, server_probe.py  # server-level greedy capture / compare helpers
 ```
 
@@ -87,7 +90,7 @@ cp fa2-build/_vllm_fa2_C.abi3.so vllm/vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,2 VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 VLLM_USE_FLASHINFER_SAMPLER=0 \
-vllm serve Qwen/Qwen3.6-27B-FP8 --tensor-parallel-size 2 --max-model-len 102400 \
+vllm serve Qwen/Qwen3.6-27B-FP8 --tensor-parallel-size 2 --max-model-len 131072 \
   --max-num-seqs 4 --gpu-memory-utilization 0.978 --reasoning-parser qwen3 \
   --host 127.0.0.1 --port 8008 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
@@ -130,7 +133,7 @@ This repository (the patches, tests, and README) is licensed under the
 **Apache License 2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
 The patches modify two upstream projects and, when applied, the patched files remain under
-their **upstream** licenses (you can't relicense someone else's code):
+their upstream licenses:
 
 - **vLLM** — Apache License 2.0
 - **vLLM flash-attention fork** — BSD 3-Clause License
@@ -138,8 +141,3 @@ their **upstream** licenses (you can't relicense someone else's code):
 All original copyright and license notices in the upstream files are retained by the patches.
 New source files added by the flash-attention patch are derivative works of that BSD 3-Clause
 project and are offered under BSD 3-Clause to stay compatible. See [`NOTICE`](NOTICE) for details.
-
-## Status
-
-Research patches against pinned upstreams; not upstreamed. Specialized for SM 8.6, e4m3,
-head_dim 128/256. e5m2 and calibrated q/prob scales are out of scope.
