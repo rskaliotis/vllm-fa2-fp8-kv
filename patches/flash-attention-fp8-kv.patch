@@ -1,0 +1,654 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 88c334b..292b287 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -134,10 +134,17 @@ string(REPLACE "-O2" "-O3" CMAKE_CUDA_FLAGS_RELWITHDEBINFO "${CMAKE_CUDA_FLAGS_R
+ 
+ if (FA2_ENABLED)
+     file(GLOB FA2_GEN_SRCS "csrc/flash_attn/src/flash_fwd_*.cu")
++    if (FA2_REDUCED_HEADDIMS)
++        list(FILTER FA2_GEN_SRCS INCLUDE REGEX "(hdim128|hdim256|fp8kvcache)")
++    endif()
+ 
+     # For CUDA we set the architectures on a per file basis
+     if (VLLM_GPU_LANG STREQUAL "CUDA")
+-        cuda_archs_loose_intersection(FA2_ARCHS "8.0+PTX" "${CUDA_ARCHS}")
++        if (FA2_REDUCED_HEADDIMS)
++            set(FA2_ARCHS "${CUDA_ARCHS}")
++        else()
++            cuda_archs_loose_intersection(FA2_ARCHS "8.0+PTX" "${CUDA_ARCHS}")
++        endif()
+         message(STATUS "FA2_ARCHS: ${FA2_ARCHS}")
+ 
+         set_gencode_flags_for_srcs(
+@@ -174,6 +181,14 @@ if (FA2_ENABLED)
+         # FLASHATTENTION_DISABLE_LOCAL
+         FLASHATTENTION_DISABLE_PYBIND
+     )
++    if (FA2_REDUCED_HEADDIMS)
++        # Collapse HEADDIM_SWITCH to head_dim {128,256} so flash_api.cpp doesn't reference
++        # the other head-dim kernels that this build does not compile. Scoped to the
++        # one host file that expands HEADDIM_SWITCH so the .cu kernels don't rebuild.
++        set_source_files_properties(
++            csrc/flash_attn/flash_api.cpp
++            PROPERTIES COMPILE_DEFINITIONS FA2_REDUCED_HEADDIMS)
++    endif()
+ endif ()
+ 
+ # FA3 requires CUDA 12.0 or later
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 2811e7c..30566c7 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -244,9 +244,23 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream, bool force_split
+         HEADDIM_SWITCH(params.d, [&] {
+             BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+                 if (params.num_splits <= 1 && !force_split_kernel) {  // If we don't set it num_splits == 0
++                    TORCH_CHECK(!params.kv_cache_fp8, "FP8 KV cache requires paged (split-KV) mode");
+                     run_mha_fwd_<elem_type, kHeadDim, Is_causal>(params, stream);
+                 } else {
+-                    run_mha_fwd_splitkv_dispatch<elem_type, kHeadDim, Is_causal>(params, stream);
++                    if (params.kv_cache_fp8) {
++                        // Storage-only FP8 KV cache is specialized for bf16 compute + head_dim
++                        // 128/256 (the head dims this build serves; Qwen3.6-27B uses 256).
++                        // Restricting the Kv_fp8=true instantiation to these keeps the explicit-
++                        // instantiation set small so compile time stays bounded.
++                        if constexpr (std::is_same_v<elem_type, cutlass::bfloat16_t>
++                                      && (kHeadDim == 128 || kHeadDim == 256)) {
++                            run_mha_fwd_splitkv_dispatch<elem_type, kHeadDim, Is_causal, /*Kv_fp8=*/true>(params, stream);
++                        } else {
++                            TORCH_CHECK(false, "FP8 KV cache is only supported for bf16 compute with head_dim 128 in this build");
++                        }
++                    } else {
++                        run_mha_fwd_splitkv_dispatch<elem_type, kHeadDim, Is_causal, /*Kv_fp8=*/false>(params, stream);
++                    }
+                 }
+             });
+         });
+@@ -534,7 +548,10 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+                const float softcap,
+                const bool return_softmax,
+                int num_splits,
+-               std::optional<at::Generator> gen_) {
++               std::optional<at::Generator> gen_,
++               // FP8 KV cache support: pass 1-element float32 tensors for per-tensor scale
++               std::optional<at::Tensor> k_descale_ = std::nullopt,
++               std::optional<at::Tensor> v_descale_ = std::nullopt) {
+ 
+     // Otherwise the kernel will be launched from cuda:0 device
+     at::cuda::CUDAGuard device_guard{q.device()};
+@@ -546,8 +563,15 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+     auto q_dtype = q.dtype();
+     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
+                 "FlashAttention only support fp16 and bf16 data type");
+-    TORCH_CHECK(k.dtype() == q_dtype, "query and key must have the same dtype");
+-    TORCH_CHECK(v.dtype() == q_dtype, "query and value must have the same dtype");
++    const bool kv_cache_fp8 = (k.dtype() == at::kFloat8_e4m3fn);
++    if (!kv_cache_fp8) {
++        TORCH_CHECK(k.dtype() == q_dtype, "query and key must have the same dtype");
++        TORCH_CHECK(v.dtype() == q_dtype, "query and value must have the same dtype");
++    } else {
++        TORCH_CHECK(v.dtype() == at::kFloat8_e4m3fn, "K and V must have the same dtype");
++        TORCH_CHECK(k_descale_.has_value() && v_descale_.has_value(),
++                    "k_descale and v_descale must be provided for FP8 KV cache");
++    }
+     TORCH_CHECK(cu_seqlens_q.dtype() == torch::kInt32, "cu_seqlens_q must have dtype int32");
+     TORCH_CHECK(cu_seqlens_k.dtype() == torch::kInt32, "cu_seqlens_k must have dtype int32");
+ 
+@@ -700,6 +724,19 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+         params.v_batch_stride = v.stride(0);
+     }
+     params.page_block_size = page_block_size;
++
++    // FP8 KV cache: set descale pointers and flag
++    if (kv_cache_fp8) {
++        TORCH_CHECK(paged_KV, "FP8 KV cache requires a paged block_table");
++        auto k_descale = k_descale_.value();
++        auto v_descale = v_descale_.value();
++        CHECK_DEVICE(k_descale); CHECK_DEVICE(v_descale);
++        TORCH_CHECK(k_descale.dtype() == torch::kFloat32, "k_descale must be float32");
++        TORCH_CHECK(v_descale.dtype() == torch::kFloat32, "v_descale must be float32");
++        params.k_descale_ptr = k_descale.data_ptr<float>();
++        params.v_descale_ptr = v_descale.data_ptr<float>();
++        params.kv_cache_fp8 = true;
++    }
+     // Keep references to these tensors to extend their lifetime
+     at::Tensor softmax_lse_accum, out_accum;
+     if (seqlenq_ngroups_swapped) {
+diff --git a/csrc/flash_attn/flash_api_torch_lib.cpp b/csrc/flash_attn/flash_api_torch_lib.cpp
+index be2d23c..f753221 100644
+--- a/csrc/flash_attn/flash_api_torch_lib.cpp
++++ b/csrc/flash_attn/flash_api_torch_lib.cpp
+@@ -36,7 +36,9 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+                const float softcap,
+                const bool return_softmax,
+                int num_splits,
+-               std::optional<at::Generator> gen_);
++               std::optional<at::Generator> gen_,
++               std::optional<at::Tensor> k_descale_ = std::nullopt,
++               std::optional<at::Tensor> v_descale_ = std::nullopt);
+ 
+ std::vector<at::Tensor>
+ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_heads x head_size
+@@ -110,7 +112,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
+             "Tensor cu_seqlens_k, Tensor? seqused_k, Tensor? leftpad_k, Tensor? block_table, Tensor? alibi_slopes, "
+             "int max_seqlen_q, int max_seqlen_k, float p_dropout, float softmax_scale, bool zero_tensors, "
+             "bool is_causal, int window_size_left, int window_size_right, float softcap, bool return_softmax, "
+-            "int num_splits, Generator? gen) -> Tensor[]");
++            "int num_splits, Generator? gen, Tensor? k_descale=None, Tensor? v_descale=None) -> Tensor[]");
+     ops.impl("varlen_fwd", torch::kCUDA, make_pytorch_shim(&mha_varlen_fwd));
+ 
+     ops.def("fwd_kvcache(Tensor! q, Tensor kcache, Tensor vcache, Tensor? k, Tensor? v, Tensor? seqlens_k, "
+diff --git a/csrc/flash_attn/src/flash.h b/csrc/flash_attn/src/flash.h
+index 8ffbb62..0e2ad6d 100644
+--- a/csrc/flash_attn/src/flash.h
++++ b/csrc/flash_attn/src/flash.h
+@@ -140,6 +140,11 @@ struct Flash_fwd_params : public Qkv_params {
+ 
+     bool unpadded_lse;  // For varlen paths: LSE is in [nheads, total_seqlen_q] format instead of [b, nheads, seqlen_q].
+     bool seqlenq_ngroups_swapped;  // q has been transposed from (b, 1, (nheads_kv ngroups), d) to (b, ngroups, nheads_kv, d).
++
++    // FP8 KV cache support (storage-only; dequantized to bf16 at load time)
++    float * __restrict__ k_descale_ptr = nullptr;  // per-tensor scale for K (device scalar)
++    float * __restrict__ v_descale_ptr = nullptr;  // per-tensor scale for V (device scalar)
++    bool kv_cache_fp8 = false;
+ };
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+@@ -187,7 +192,7 @@ struct Flash_bwd_params : public Flash_fwd_params {
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+ template<typename T, int Headdim, bool Is_causal> void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream);
+-template<typename T, int Headdim, bool Is_causal> void run_mha_fwd_splitkv_dispatch(Flash_fwd_params &params, cudaStream_t stream);
++template<typename T, int Headdim, bool Is_causal, bool Kv_fp8=false> void run_mha_fwd_splitkv_dispatch(Flash_fwd_params &params, cudaStream_t stream);
+ 
+ template<typename T, int Headdim, bool Is_causal> void run_mha_bwd_(Flash_bwd_params &params, cudaStream_t stream);
+ 
+diff --git a/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim128_bf16_causal_sm80.cu b/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim128_bf16_causal_sm80.cu
+new file mode 100644
+index 0000000..0b94dd0
+--- /dev/null
++++ b/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim128_bf16_causal_sm80.cu
+@@ -0,0 +1,9 @@
++// FP8 KV-cache dequant path (storage-only, Ampere/sm_86): explicit instantiation.
++// Sharded per (dtype, headdim, causal) like the stock split files to keep each TU's
++// compile time bounded. Only bf16 + head_dim 128 is built (see run_mha_fwd in flash_api.cpp).
++#include "namespace_config.h"
++#include "flash_fwd_launch_template.h"
++
++namespace FLASH_NAMESPACE {
++template void run_mha_fwd_splitkv_dispatch<cutlass::bfloat16_t, 128, true, true>(Flash_fwd_params &, cudaStream_t);
++} // namespace FLASH_NAMESPACE
+diff --git a/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim128_bf16_sm80.cu b/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim128_bf16_sm80.cu
+new file mode 100644
+index 0000000..bebef06
+--- /dev/null
++++ b/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim128_bf16_sm80.cu
+@@ -0,0 +1,9 @@
++// FP8 KV-cache dequant path (storage-only, Ampere/sm_86): explicit instantiation.
++// Sharded per (dtype, headdim, causal) like the stock split files to keep each TU's
++// compile time bounded. Only bf16 + head_dim 128 is built (see run_mha_fwd in flash_api.cpp).
++#include "namespace_config.h"
++#include "flash_fwd_launch_template.h"
++
++namespace FLASH_NAMESPACE {
++template void run_mha_fwd_splitkv_dispatch<cutlass::bfloat16_t, 128, false, true>(Flash_fwd_params &, cudaStream_t);
++} // namespace FLASH_NAMESPACE
+diff --git a/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim256_bf16_causal_sm80.cu b/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim256_bf16_causal_sm80.cu
+new file mode 100644
+index 0000000..1c3b38f
+--- /dev/null
++++ b/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim256_bf16_causal_sm80.cu
+@@ -0,0 +1,9 @@
++// FP8 KV-cache dequant path (storage-only, Ampere/sm_86): explicit instantiation.
++// Sharded per (dtype, headdim, causal) like the stock split files to keep each TU's
++// compile time bounded. Built for bf16 + head_dim 256 (Qwen3.6-27B uses head_dim 256).
++#include "namespace_config.h"
++#include "flash_fwd_launch_template.h"
++
++namespace FLASH_NAMESPACE {
++template void run_mha_fwd_splitkv_dispatch<cutlass::bfloat16_t, 256, true, true>(Flash_fwd_params &, cudaStream_t);
++} // namespace FLASH_NAMESPACE
+diff --git a/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim256_bf16_sm80.cu b/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim256_bf16_sm80.cu
+new file mode 100644
+index 0000000..084ee5d
+--- /dev/null
++++ b/csrc/flash_attn/src/flash_fwd_fp8kvcache_hdim256_bf16_sm80.cu
+@@ -0,0 +1,9 @@
++// FP8 KV-cache dequant path (storage-only, Ampere/sm_86): explicit instantiation.
++// Sharded per (dtype, headdim, causal) like the stock split files to keep each TU's
++// compile time bounded. Built for bf16 + head_dim 256 (Qwen3.6-27B uses head_dim 256).
++#include "namespace_config.h"
++#include "flash_fwd_launch_template.h"
++
++namespace FLASH_NAMESPACE {
++template void run_mha_fwd_splitkv_dispatch<cutlass::bfloat16_t, 256, false, true>(Flash_fwd_params &, cudaStream_t);
++} // namespace FLASH_NAMESPACE
+diff --git a/csrc/flash_attn/src/flash_fwd_kernel.h b/csrc/flash_attn/src/flash_fwd_kernel.h
+index 7512828..7d6ea0a 100644
+--- a/csrc/flash_attn/src/flash_fwd_kernel.h
++++ b/csrc/flash_attn/src/flash_fwd_kernel.h
+@@ -495,7 +495,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+-template<typename Kernel_traits, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, typename Params>
++template<typename Kernel_traits, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, bool Kv_fp8, typename Params>
+ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, const int bidb, const int bidh, const int m_block, const int n_split_idx, const int num_n_splits) {
+ 
+     using Element = typename Kernel_traits::Element;
+@@ -846,11 +846,35 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+         }
+     }
+ 
++    // FP8 KV cache: compute per-head base pointers and descale scalars (compile-time gated)
++    const cutlass::float_e4m3_t* k_fp8_head_ptr = nullptr;
++    const cutlass::float_e4m3_t* v_fp8_head_ptr = nullptr;
++    float k_descale_val = 1.f;
++    float v_descale_val = 1.f;
++    if constexpr (Kv_fp8) {
++        const index_t head_offset_k = (index_t)(bidh / params.h_h_k_ratio) * params.k_head_stride;
++        const index_t head_offset_v = (index_t)(bidh / params.h_h_k_ratio) * params.v_head_stride;
++        k_fp8_head_ptr = reinterpret_cast<const cutlass::float_e4m3_t*>(params.k_ptr) + head_offset_k;
++        v_fp8_head_ptr = reinterpret_cast<const cutlass::float_e4m3_t*>(params.v_ptr) + head_offset_v;
++        k_descale_val = params.k_descale_ptr[0];
++        v_descale_val = params.v_descale_ptr[0];
++    }
++
+     int n_block = n_block_max - 1;
+     // We don't need to clear the sK smem tiles since we'll mask out the scores anyway.
+-    FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_KV, tKgK, tKsK, tKVcKV, tKVpKV,
+-                                                 binfo.actual_seqlen_k - n_block * kBlockN);
+-    cute::cp_async_fence();
++    if constexpr (Kv_fp8) {
++        FLASH_NAMESPACE::copy_kv_fp8_dequant_paged<Kernel_traits, /*Clear_OOB_MN=*/true>(
++            k_fp8_head_ptr, sK, n_block, block_table, tidx,
++            params.page_block_size, params.k_batch_stride, params.k_row_stride,
++            k_descale_val, binfo.actual_seqlen_k - n_block * kBlockN);
++        // Synchronous stores; emit a (now-empty) cp.async group so the unconditional
++        // cp_async_wait<0>() calls below stay balanced (keeps cicc's pipeline model sane).
++        cute::cp_async_fence();
++    } else {
++        FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_KV, tKgK, tKsK, tKVcKV, tKVpKV,
++                                                     binfo.actual_seqlen_k - n_block * kBlockN);
++        cute::cp_async_fence();
++    }
+ 
+     // FLASH_NAMESPACE::cp_async_wait<0>();
+     // __syncthreads();
+@@ -883,21 +907,30 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+         __syncthreads();
+ 
+         // Advance gV
+-        if (masking_step > 0) {
+-            if (block_table == nullptr) {
+-                tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
++        if constexpr (Kv_fp8) {
++            const int v_seqlen_limit = (masking_step > 0) ? kBlockN : (binfo.actual_seqlen_k - n_block * kBlockN);
++            FLASH_NAMESPACE::copy_kv_fp8_dequant_paged<Kernel_traits, /*Clear_OOB_MN=*/true>(
++                v_fp8_head_ptr, sV, n_block, block_table, tidx,
++                params.page_block_size, params.v_batch_stride, params.v_row_stride,
++                v_descale_val, v_seqlen_limit);
++            cute::cp_async_fence();
++        } else {
++            if (masking_step > 0) {
++                if (block_table == nullptr) {
++                    tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
++                } else {
++                    tVgV.data() = gV.data() + flash::resolve_thread_kv_page_slice_offset<Kernel_traits>(tidx, n_block, params.page_block_size,
++                        block_table, params.v_batch_stride, params.v_row_stride);
++                }
++                FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_KV, tVgV, tVsV, tKVcKV, tKVpKV);
+             } else {
+-                tVgV.data() = gV.data() + flash::resolve_thread_kv_page_slice_offset<Kernel_traits>(tidx, n_block, params.page_block_size,
+-                    block_table, params.v_batch_stride, params.v_row_stride);
++                // Clear the smem tiles to account for predicated off loads
++                FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
++                    gmem_tiled_copy_KV, tVgV, tVsV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN
++                );
+             }
+-            FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_KV, tVgV, tVsV, tKVcKV, tKVpKV);
+-        } else {
+-            // Clear the smem tiles to account for predicated off loads
+-            FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
+-                gmem_tiled_copy_KV, tVgV, tVsV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN
+-            );
++            cute::cp_async_fence();
+         }
+-        cute::cp_async_fence();
+ 
+         FLASH_NAMESPACE::gemm(
+             acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
+@@ -919,17 +952,25 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+         // __syncthreads();
+ 
+         if (n_block > n_block_min) {
+-            // Advance gK
+-            if (block_table == nullptr) {
+-                tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
++            // Advance gK (prefetch next block)
++            if constexpr (Kv_fp8) {
++                FLASH_NAMESPACE::copy_kv_fp8_dequant_paged<Kernel_traits, /*Clear_OOB_MN=*/false>(
++                    k_fp8_head_ptr, sK, n_block - 1, block_table, tidx,
++                    params.page_block_size, params.k_batch_stride, params.k_row_stride,
++                    k_descale_val, kBlockN);
++                cute::cp_async_fence();
+             } else {
+-                tKgK.data() = gK.data() + flash::resolve_thread_kv_page_slice_offset<Kernel_traits>(tidx, n_block - 1, params.page_block_size, 
+-                    block_table, params.k_batch_stride, params.k_row_stride);
++                if (block_table == nullptr) {
++                    tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
++                } else {
++                    tKgK.data() = gK.data() + flash::resolve_thread_kv_page_slice_offset<Kernel_traits>(tidx, n_block - 1, params.page_block_size,
++                        block_table, params.k_batch_stride, params.k_row_stride);
++                }
++                FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_KV, tKgK, tKsK, tKVcKV, tKVpKV);
++                // This cp_async_fence needs to be in the if block, otherwise the synchronization
++                // isn't right and we get race conditions.
++                cute::cp_async_fence();
+             }
+-            FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_KV, tKgK, tKsK, tKVcKV, tKVpKV);
+-            // This cp_async_fence needs to be in the if block, otherwise the synchronization
+-            // isn't right and we get race conditions.
+-            cute::cp_async_fence();
+         }
+ 
+         // We have key_padding_mask so we'll need to Check_inf
+@@ -959,17 +1000,24 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+         clear(acc_s);
+         FLASH_NAMESPACE::cp_async_wait<0>();
+         __syncthreads();
+-        // Advance gV
+-        if (block_table == nullptr) {
+-            tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
++        // Advance gV (non-masking: full block, all rows valid)
++        if constexpr (Kv_fp8) {
++            FLASH_NAMESPACE::copy_kv_fp8_dequant_paged<Kernel_traits, /*Clear_OOB_MN=*/false>(
++                v_fp8_head_ptr, sV, n_block, block_table, tidx,
++                params.page_block_size, params.v_batch_stride, params.v_row_stride,
++                v_descale_val, kBlockN);
++            cute::cp_async_fence();
+         } else {
+-            tVgV.data() = gV.data() + flash::resolve_thread_kv_page_slice_offset<Kernel_traits>(tidx, n_block, params.page_block_size, 
+-                block_table, params.v_batch_stride, params.v_row_stride);
++            if (block_table == nullptr) {
++                tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
++            } else {
++                tVgV.data() = gV.data() + flash::resolve_thread_kv_page_slice_offset<Kernel_traits>(tidx, n_block, params.page_block_size,
++                    block_table, params.v_batch_stride, params.v_row_stride);
++            }
++            FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_KV, tVgV, tVsV, tKVcKV, tKVpKV);
++            cute::cp_async_fence();
+         }
+ 
+-        FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_KV, tVgV, tVsV, tKVcKV, tKVpKV);
+-        cute::cp_async_fence();
+-
+         FLASH_NAMESPACE::gemm(
+             acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
+             smem_thr_copy_Q, smem_thr_copy_K
+@@ -981,17 +1029,25 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+         FLASH_NAMESPACE::cp_async_wait<0>();
+         __syncthreads();
+         if (n_block > n_block_min) {
+-            // Advance gK
+-            if (block_table == nullptr) {
+-                tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
++            // Advance gK (prefetch next block)
++            if constexpr (Kv_fp8) {
++                FLASH_NAMESPACE::copy_kv_fp8_dequant_paged<Kernel_traits, /*Clear_OOB_MN=*/false>(
++                    k_fp8_head_ptr, sK, n_block - 1, block_table, tidx,
++                    params.page_block_size, params.k_batch_stride, params.k_row_stride,
++                    k_descale_val, kBlockN);
++                cute::cp_async_fence();
+             } else {
+-                tKgK.data() = gK.data() + flash::resolve_thread_kv_page_slice_offset<Kernel_traits>(tidx, n_block - 1, params.page_block_size, 
+-                    block_table, params.k_batch_stride, params.k_row_stride);            
++                if (block_table == nullptr) {
++                    tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
++                } else {
++                    tKgK.data() = gK.data() + flash::resolve_thread_kv_page_slice_offset<Kernel_traits>(tidx, n_block - 1, params.page_block_size,
++                        block_table, params.k_batch_stride, params.k_row_stride);
++                }
++                FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_KV, tKgK, tKsK, tKVcKV, tKVpKV);
++                // This cp_async_fence needs to be in the if block, otherwise the synchronization
++                // isn't right and we get race conditions.
++                cute::cp_async_fence();
+             }
+-            FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_KV, tKgK, tKsK, tKVcKV, tKVpKV);
+-            // This cp_async_fence needs to be in the if block, otherwise the synchronization
+-            // isn't right and we get race conditions.
+-            cute::cp_async_fence();
+         }
+ 
+         mask.template apply_mask</*Causal_mask=*/false>(
+@@ -1108,7 +1164,7 @@ inline __device__ void compute_attn(const Params &params) {
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+-template<typename Kernel_traits, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, typename Params>
++template<typename Kernel_traits, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, bool Kv_fp8, typename Params>
+ inline __device__ void compute_attn_splitkv(const Params &params) {
+     const int m_block = blockIdx.x;
+     // The block index for the batch.
+@@ -1117,7 +1173,7 @@ inline __device__ void compute_attn_splitkv(const Params &params) {
+     const int bidh = Split ? blockIdx.z - bidb * params.h : blockIdx.z;
+     const int n_split_idx = Split ? blockIdx.y : 0;
+     const int num_n_splits = Split ? gridDim.y : 1;
+-    FLASH_NAMESPACE::compute_attn_1rowblock_splitkv<Kernel_traits, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Split, Append_KV>(params, bidb, bidh, m_block, n_split_idx, num_n_splits);
++    FLASH_NAMESPACE::compute_attn_1rowblock_splitkv<Kernel_traits, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Split, Append_KV, Kv_fp8>(params, bidb, bidh, m_block, n_split_idx, num_n_splits);
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/csrc/flash_attn/src/flash_fwd_launch_template.h b/csrc/flash_attn/src/flash_fwd_launch_template.h
+index 934e7b9..2ead0da 100644
+--- a/csrc/flash_attn/src/flash_fwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_fwd_launch_template.h
+@@ -38,9 +38,9 @@ DEFINE_FLASH_FORWARD_KERNEL(flash_fwd_kernel, bool Is_dropout, bool Is_causal, b
+     #endif
+ }
+ 
+-DEFINE_FLASH_FORWARD_KERNEL(flash_fwd_splitkv_kernel, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV) {
++DEFINE_FLASH_FORWARD_KERNEL(flash_fwd_splitkv_kernel, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, bool Kv_fp8) {
+     #if defined(ARCH_SUPPORTS_FLASH)
+-        FLASH_NAMESPACE::compute_attn_splitkv<Kernel_traits, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Split, Append_KV>(params);
++        FLASH_NAMESPACE::compute_attn_splitkv<Kernel_traits, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Split, Append_KV, Kv_fp8>(params);
+     #else
+         FLASH_UNSUPPORTED_ARCH
+     #endif
+@@ -98,7 +98,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+     });
+ }
+ 
+-template<typename Kernel_traits, bool Is_causal>
++template<typename Kernel_traits, bool Is_causal, bool Kv_fp8>
+ void run_flash_splitkv_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+     static_assert(!Kernel_traits::Is_Q_in_regs, "SplitKV implementation does not support Is_Q_in_regs");
+     static_assert(!Kernel_traits::Share_Q_K_smem, "SplitKV implementation does not support Share_Q_K_smem");
+@@ -117,7 +117,7 @@ void run_flash_splitkv_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+                                 // If Append_KV, then we must have seqlen_offsets, which means cu_seqlens_k != nullptr.
+                                 // If not IsEvenKConst, we also set IsEvenMNConst to false to reduce number of templates.
+                                 // If Is_local, set Is_causal to false
+-                                auto kernel = &flash_fwd_splitkv_kernel<Kernel_traits, Is_causal, Is_local && !Is_causal, Has_alibi, IsEvenMNConst && !Append_KV && IsEvenKConst && !Is_local && !Has_alibi && Kernel_traits::kHeadDim <= 128, IsEvenKConst && !Has_alibi, Is_softcap, Split, Append_KV>;
++                                auto kernel = &flash_fwd_splitkv_kernel<Kernel_traits, Is_causal, Is_local && !Is_causal, Has_alibi, IsEvenMNConst && !Append_KV && IsEvenKConst && !Is_local && !Has_alibi && Kernel_traits::kHeadDim <= 128, IsEvenKConst && !Has_alibi, Is_softcap, Split, Append_KV, Kv_fp8>;
+                                 // auto kernel = &flash_fwd_splitkv_kernel<Kernel_traits, Is_causal, false, true, Split, Append_KV>;
+                                 // auto kernel = &flash_fwd_splitkv_kernel<Kernel_traits, Is_causal, false, IsEvenKConst>;
+                                 if (smem_size >= 48 * 1024) {
+@@ -160,13 +160,13 @@ void run_flash_splitkv_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+     }
+ }
+ 
+-template<typename T, int Headdim, bool Is_causal>
++template<typename T, int Headdim, bool Is_causal, bool Kv_fp8>
+ void run_mha_fwd_splitkv_dispatch(Flash_fwd_params &params, cudaStream_t stream) {
+     constexpr static int kBlockM = 64;  // Fixed for all head dimensions
+     // TD [2023-08-28]: nvcc segfaults for headdim 96 with block size 64 x 256,
+     // and for headdim 192 with block size 64 x 128.
+     constexpr static int kBlockN = Headdim <= 64 ? 256 : (Headdim <= 128 ? 128 : 64);
+-    run_flash_splitkv_fwd<Flash_fwd_kernel_traits<Headdim, kBlockM, kBlockN, 4, false, false, T>, Is_causal>(params, stream);
++    run_flash_splitkv_fwd<Flash_fwd_kernel_traits<Headdim, kBlockM, kBlockN, 4, false, false, T>, Is_causal, Kv_fp8>(params, stream);
+ }
+ 
+ template<typename T, bool Is_causal>
+diff --git a/csrc/flash_attn/src/static_switch.h b/csrc/flash_attn/src/static_switch.h
+index 70d14da..f8e4823 100644
+--- a/csrc/flash_attn/src/static_switch.h
++++ b/csrc/flash_attn/src/static_switch.h
+@@ -87,6 +87,25 @@
+     }                                        \
+   }()
+ 
++#ifdef FA2_REDUCED_HEADDIMS
++// Build only the head_dim 128 and 256 kernels (the head dims this deployment serves;
++// Qwen3.6-27B uses head_dim 256). Collapsing the switch avoids emitting references to
++// the other head-dim kernels, which are not compiled in this build, so the library links.
++#define HEADDIM_SWITCH(HEADDIM, ...)   \
++  [&] {                                    \
++    if ((HEADDIM) <= 128) {                \
++      constexpr static int kHeadDim = 128; \
++      return __VA_ARGS__();                \
++    } else if ((HEADDIM) <= 256) {         \
++      constexpr static int kHeadDim = 256; \
++      return __VA_ARGS__();                \
++    }                                      \
++    TORCH_CHECK(false,                     \
++      "This FA2 build only supports head_dim <= 256 (FA2_REDUCED_HEADDIMS)"); \
++    constexpr static int kHeadDim = 256;   \
++    return __VA_ARGS__();                   \
++  }()
++#else
+ #define HEADDIM_SWITCH(HEADDIM, ...)   \
+   [&] {                                    \
+     if (HEADDIM <= 32) {                   \
+@@ -109,3 +128,4 @@
+       return __VA_ARGS__();                \
+     }                                      \
+   }()
++#endif
+diff --git a/csrc/flash_attn/src/utils.h b/csrc/flash_attn/src/utils.h
+index 970b275..d19ca81 100644
+--- a/csrc/flash_attn/src/utils.h
++++ b/csrc/flash_attn/src/utils.h
+@@ -474,4 +474,67 @@ __forceinline__ __device__ void calculate_dtanh(Tensor<Engine0, Layout0> &src_te
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
++// FP8 KV-cache dequant: load fp8 elements from a paged KV cache and store bf16/fp16 to smem.
++// Specialized for SM 8.x (Ampere) where FP8 hardware is not available; software conversion only.
++// Assumes block_table != nullptr (paged cache only).
++// Template params:
++//   Kernel_traits: provides kBlockN, kHeadDim, kNThreads, kGmemThreadsPerRow, kGmemRowsPerThread, kGmemElemsPerLoad
++//   Clear_OOB_MN: if true, write 0 for rows >= seqlen_limit (last block boundary)
++template <typename Kernel_traits, bool Clear_OOB_MN=true, typename SmemTensor>
++__forceinline__ __device__ void copy_kv_fp8_dequant_paged(
++    const cutlass::float_e4m3_t* kv_head_ptr,  // fp8 ptr already offset to the correct head
++    SmemTensor& sKV,                            // swizzled bf16 smem tile (kBlockN x kHeadDim)
++    const int n_block,
++    const int* block_table,
++    const int tidx,
++    const int page_block_size,
++    const int64_t page_stride,   // in fp8 elements (physical page stride = k/v_batch_stride)
++    const int64_t row_stride,    // in fp8 elements (k/v_row_stride)
++    const float descale,
++    const int seqlen_limit       // actual_seqlen_k - n_block * kBlockN
++) {
++    using Element = typename Kernel_traits::Element;
++    constexpr int kBlockN = Kernel_traits::kBlockN;
++    constexpr int kHeadDim = Kernel_traits::kHeadDim;
++    constexpr int kGmemThreadsPerRow = Kernel_traits::kGmemThreadsPerRow;
++    constexpr int kGmemRowsPerThread = Kernel_traits::kGmemRowsPerThread;
++    constexpr int kGmemElemsPerLoad = Kernel_traits::kGmemElemsPerLoad;
++    // Number of passes to cover kHeadDim columns with this thread layout
++    constexpr int n_col_passes = kHeadDim / (kGmemThreadsPerRow * kGmemElemsPerLoad);
++
++    const int row_base = (tidx / kGmemThreadsPerRow) * kGmemRowsPerThread;
++    const int col_base = (tidx % kGmemThreadsPerRow) * kGmemElemsPerLoad;
++
++    // All kGmemRowsPerThread rows this thread handles fall within one page
++    // (guaranteed when kGmemRowsPerThread divides page_block_size, which holds for typical configs).
++    const int64_t global_row_base = (int64_t)n_block * kBlockN + row_base;
++    const int page_idx = block_table[global_row_base / page_block_size];
++    const int page_row_base = (int)(global_row_base % page_block_size);
++    const cutlass::float_e4m3_t* page_ptr = kv_head_ptr + (int64_t)page_idx * page_stride;
++
++    #pragma unroll
++    for (int m = 0; m < kGmemRowsPerThread; m++) {
++        const int row = row_base + m;
++        const bool row_valid = !Clear_OOB_MN || (row < seqlen_limit);
++        const cutlass::float_e4m3_t* row_ptr = page_ptr + (int64_t)(page_row_base + m) * row_stride;
++
++        #pragma unroll
++        for (int k_pass = 0; k_pass < n_col_passes; k_pass++) {
++            #pragma unroll
++            for (int v = 0; v < kGmemElemsPerLoad; v++) {
++                const int col = col_base + k_pass * (kGmemThreadsPerRow * kGmemElemsPerLoad) + v;
++                if (row_valid) {
++                    // Software fp8->float->bf16 conversion (no hardware fp8 on Ampere)
++                    float fval = float(row_ptr[col]) * descale;
++                    sKV(row, col) = Element(fval);
++                } else {
++                    sKV(row, col) = Element(0.f);
++                }
++            }
++        }
++    }
++}
++
++////////////////////////////////////////////////////////////////////////////////////////////////////
++
+ }  // namespace FLASH_NAMESPACE
+diff --git a/pyproject.toml b/pyproject.toml
+index 4a3200a..450e0d8 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -5,7 +5,7 @@ requires = [
+     "ninja",
+     "packaging",
+     "setuptools >= 49.4.0",
+-    "torch == 2.4.0",
++    "torch == 2.11.0",
+     "wheel",
+     "jinja2",
+ ]
+diff --git a/vllm_flash_attn/flash_attn_interface.py b/vllm_flash_attn/flash_attn_interface.py
+index a61d0f9..dda73dc 100644
+--- a/vllm_flash_attn/flash_attn_interface.py
++++ b/vllm_flash_attn/flash_attn_interface.py
+@@ -240,21 +240,21 @@ def flash_attn_varlen_func(
+     dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
+     
+     if fa_version == 2:
+-        if scheduler_metadata is not None and q_descale is not None \
+-            and k_descale is not None and v_descale is not None:
+-                raise NotImplementedError(
+-                    "FA2 does not support scheduler_metadata, q_descale, "
+-                    "k_descale, v_descale"
+-                )
++        if scheduler_metadata is not None:
++            raise NotImplementedError("FA2 does not support scheduler_metadata")
+         if s_aux is not None:
+             raise NotImplementedError("FA2 does not support s_aux")
+         if num_splits > 1:
+             raise NotImplementedError("FA2 does not support num_splits > 1")
++        # For FP8 KV cache, pass per-tensor descale tensors to the C++ op.
++        # q_descale is not used for FA2 (queries remain bf16/fp16).
++        fa2_k_descale = k_descale if (k_descale is not None and k.dtype == torch.float8_e4m3fn) else None
++        fa2_v_descale = v_descale if (v_descale is not None and v.dtype == torch.float8_e4m3fn) else None
+         out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
+             q, k, v,
+             out,
+             cu_seqlens_q,
+-            # cu_seqlens_k not used since we use seqused_k, but flash_api.cpp 
++            # cu_seqlens_k not used since we use seqused_k, but flash_api.cpp
+             # still wants it so we pass all zeros
+             dummy_cu_seqlens_k if cu_seqlens_k is None else cu_seqlens_k,
+             seqused_k,
+@@ -273,6 +273,8 @@ def flash_attn_varlen_func(
+             return_softmax_lse and dropout_p > 0,
+             num_splits,
+             None,
++            fa2_k_descale,
++            fa2_v_descale,
+         )
+     elif fa_version == 3:
+         assert alibi_slopes is None, "Alibi is not supported in FA3"
